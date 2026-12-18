@@ -4,7 +4,6 @@ Engram is a SillyTavern memory extension (React 19 + Vite 8 + Tailwind v4) at th
 
 ## Repo conventions
 
-- Node 24 (`.node-version`), pnpm.
 - `@/` alias for `src/`; explicit `.ts`/`.tsx` extensions; no `index.ts` barrels.
 - All SillyTavern API access goes through `@/sillytavern`. Never use bare `SillyTavern`/`TavernHelper`/`EjsTemplate`/`Mvu`/`toastr` globals — they race with sibling-extension load order.
 - Static imports by default; `vite.config.ts` sets `codeSplitting: false`, so dynamic imports only help for cycles or deferred evaluation.
@@ -14,15 +13,16 @@ Engram is a SillyTavern memory extension (React 19 + Vite 8 + Tailwind v4) at th
 - `vendor/` is read-only (AFPL/AGPL upstreams). Patch plugin code; update via `scripts/update-vendor.sh`, then `pnpm gen:types` (writes `src/types/vendor/jsr-function.d.ts`) after `JS-Slash-Runner` updates and commit the result. Check file size before grepping vendor (tokenizer models, source maps, fonts).
 - `manifest.json` is the version source of truth; keep `package.json` in sync.
 
-## SillyTavern dev loop
+## Dev loop
+
+If headless unit test is enough (e.g. the change doesn't touch frontend), don't run full in-browser visual test.
 
 SillyTavern loads the extension from disk (`manifest.json` → `dist/index.js`). Source changes need `pnpm build` (~2s) and a browser refresh; `pnpm dev:watch` rebuilds on change.
 
 Setup from `vendor/SillyTavern`:
 
 ```sh
-npm ci
-node server.js          # 127.0.0.1:8000
+pnpm run start:global    # 127.0.0.1:8000
 ```
 
 Link once (ignored by SillyTavern's `.gitignore`):
@@ -45,4 +45,4 @@ After making changes:
 
 ## VCS
 
-Use `jj` vcs exclusively. Conventional commits (`type(scope): summary`), land on `master`. Colocated git is available for pushes. Don't commit on behalf of the user without permission.
+Use `jj` vcs exclusively. Don't commit on behalf of the user without permission.
