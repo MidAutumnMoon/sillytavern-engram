@@ -26,7 +26,7 @@
         "react-dom": "^19.2.7",
         "react-virtuoso": "^4.18.11",
         "type-fest": "^5.8.0",
-        "zod": "^4.4.3",
+        "zod": "^4.6.6",
         "zustand": "^5.0.14"
     },
     "devDependencies": {
