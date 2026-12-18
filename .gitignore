@@ -1,0 +1,50 @@
+# tooling
+node_modules/
+.jj/
+*.tsbuildinfo
+coverage/
+.vite/
+
+# build outputs (scoped so vendored upstream trees keep their tracked dist/)
+/dist/
+plugins/*/dist/
+
+# vendored upstreams: runtime droppings from running a local SillyTavern
+# instance out of vendor/ (installed with npm ci, not workspace-managed).
+# NOTE: npm ci never writes package-lock.json — do not ignore it; the vendored
+# lockfile must stay tracked for `npm ci` to work on fresh clones.
+vendor/*/node_modules/
+vendor/.preserve-*
+
+# logs
+*.log
+npm-debug.log*
+
+# editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# agent tooling state
+.agents/
+.kilocode/
+.playwright-mcp/
+
+# env files
+.env
+.env.local
+.env.*.local
+
+# scratch
+*.tmp
+*.temp
+*.code-workspace
+test/private/
+
+# nix / direnv
+.direnv/
+result
+
+.zcodeignore

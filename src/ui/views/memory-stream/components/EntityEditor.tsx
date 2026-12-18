@@ -1,0 +1,562 @@
+/**
+ * EntityEditor - 实体编辑面板
+ *
+ * 功能：
+ * 1. 编辑实体基本信息 (Name/Type/Aliases)
+ * 2. 编辑 Profile JSON (核心)
+ * 3. 自动同步/手动修改 Description (YAML from Profile)
+ */
+import type { EntityNode, EntityType } from "@/data/types/graph.ts";
+import { currentValue } from "@/domain/memory/fieldHistory.ts";
+import { Logger } from "@/logger/Logger.ts";
+import { LogModule } from "@/logger/LogModule.ts";
+import { Divider } from "@/ui/components/layout/Divider.tsx";
+import { useResponsive } from "@/ui/hooks/useResponsive.ts";
+import { safeStringify } from "@/utils/safeStringify.ts";
+import { dump as yamlDump } from "js-yaml"; // 需要确认项目是否已安装 js-yaml，如果没有则需要简单实现或引入
+import { debounce } from "lodash"; // Phase 3 Performance Add: 引入防抖
+import { AlertTriangle, History, RefreshCw, Trash2 } from "lucide-react";
+import React, {
+    useCallback,
+    useEffect,
+    useImperativeHandle,
+    useMemo,
+    useRef,
+    useState,
+} from "react";
+import { EditorHeader } from "./EditorHeader.tsx";
+
+/**
+ * 格式化 tracked 字段的当前值用于只读展示。
+ */
+function formatTrackedValue(v: unknown): string {
+    if (v === undefined || v === null) return "∅";
+    if (typeof v === "string") return v;
+    if (Array.isArray(v)) return v.join(", ");
+    if (typeof v === "object") {
+        try {
+            return JSON.stringify(v);
+        } catch {
+            return String(v);
+        }
+    }
+    return String(v);
+}
+
+/**
+ * 根据实体类型获取对应的文字颜色类名
+ */
+function getEntityTextTypeColor(type: string): string {
+    switch (type.toLowerCase()) {
+        case "char":
+        case "character": {
+            return "text-emphasis";
+        }
+        case "loc":
+        case "location": {
+            return "text-value";
+        }
+        case "item": {
+            return "text-label";
+        }
+        case "concept": {
+            return "text-heading";
+        }
+        default: {
+            return "text-foreground";
+        }
+    }
+}
+
+// 类型别名简化
+interface EntityEditorHandle {
+    save: () => void;
+    isDirty: () => boolean;
+}
+
+interface EntityEditorProps {
+    entity: EntityNode | null;
+    isFullScreen?: boolean;
+    onSave?: (id: string, updates: Partial<EntityNode>) => void;
+    onDelete?: (id: string) => void;
+    onClose: () => void;
+}
+
+const ENTITY_TYPES: { value: string; label: string }[] = [
+    { label: "角色 (Character)", value: "char" },
+    { label: "地点 (Location)", value: "loc" },
+    { label: "物品 (Item)", value: "item" },
+    { label: "概念 (Concept)", value: "concept" },
+    { label: "其他 (Unknown)", value: "unknown" },
+];
+
+const inputStyle: React.CSSProperties = {
+    background: "transparent",
+    border: "none",
+    borderBottom: "1px solid var(--border)",
+    borderRadius: 0,
+    color: "var(--foreground, inherit)",
+    fontSize: "14px",
+    outline: "none",
+    padding: "8px 0",
+    width: "100%",
+};
+
+export const EntityEditor = ({
+    entity,
+    isFullScreen = false,
+    onSave,
+    onDelete,
+    onClose,
+    ref,
+}: EntityEditorProps & { ref?: React.Ref<EntityEditorHandle> }) => {
+    const isMobile = useResponsive();
+    // Local State
+    const [name, setName] = useState("");
+    const [type, setType] = useState<EntityType | string>("unknown");
+    const [aliases, setAliases] = useState("");
+    const [description, setDescription] = useState("");
+    const [profileJson, setProfileJson] = useState("");
+    const [jsonError, setJsonError] = useState<string | null>(null);
+    const [isDirty, setIsDirty] = useState(false);
+    const [lastEntityId, setLastEntityId] = useState<string | null>(null);
+
+    // Refs
+    const isMountedRef = useRef(true);
+    const timeoutRef = useRef<number | null>(null);
+
+    useEffect(
+        () => () => {
+            isMountedRef.current = false;
+        },
+        [],
+    );
+
+    // Load data
+    useEffect(() => {
+        if (entity && entity.id !== lastEntityId) {
+            setName(entity.name);
+            setType(entity.type);
+            setAliases(entity.aliases ? entity.aliases.join(", ") : "");
+            setDescription(entity.description || "");
+            // 元数据 JSON 只展示非 tracked 字段——tracked 字段从 field_history 解析，
+            // 不在此编辑（编辑它们会绕过版本化）。回写时再把 tracked 字段从 field_history
+            // 合并回 profile，保持 profile 作为完整当前快照（向后兼容）。
+            const tracked = new Set(
+                Array.isArray(entity.tracked_fields)
+                    ? entity.tracked_fields
+                    : [],
+            );
+            const editableProfile: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(entity.profile || {})) {
+                if (!tracked.has(k)) editableProfile[k] = v;
+            }
+            setProfileJson(safeStringify(editableProfile));
+            setJsonError(null);
+            setIsDirty(false);
+            setLastEntityId(entity.id);
+        }
+    }, [entity, lastEntityId]);
+
+    // Sync Helper
+    const syncToParent = useCallback(() => {
+        if (!entity || jsonError) return;
+
+        let parsedProfile: Record<string, unknown> = {};
+        try {
+            parsedProfile = JSON.parse(profileJson);
+        } catch (error) {
+            Logger.error(
+                LogModule.MEMORY_STREAM,
+                "JSON Parse Error during sync",
+                error,
+            );
+            // 🐛 P0 Bugfix: 如果 JSON 有语法错误，直接阻断提交，绝不使用 `{}` 覆盖原数据
+            return;
+        }
+
+        // 把 tracked 字段从 field_history 的当前值合并回 profile。
+        // 编辑器只编辑非 tracked 字段；tracked 字段是版本化的，不允许在此修改。
+        // 合并确保 profile 始终是完整当前快照（向后兼容：description 仍含状态字段值）。
+        const tracked = Array.isArray(entity.tracked_fields)
+            ? entity.tracked_fields
+            : [];
+        const mergedProfile: Record<string, unknown> = { ...parsedProfile };
+        for (const field of tracked) {
+            const cur = currentValue(entity.field_history?.[field]);
+            if (cur !== undefined) {
+                mergedProfile[field] = cur;
+            } else if (field in (entity.profile || {})) {
+                // field_history 无记录但旧 profile 有值（迁移期数据）——保留旧值
+                mergedProfile[field] = entity.profile![field];
+            }
+        }
+
+        const updates: Partial<EntityNode> = {
+            name,
+            type: type as EntityType,
+            aliases: aliases
+                .split(/[,，]/)
+                .map((s) => s.trim())
+                .filter(Boolean),
+            description, // Allow manual override, or auto-generated
+            profile: mergedProfile,
+        };
+
+        onSave?.(entity.id, updates);
+    }, [
+        entity,
+        name,
+        type,
+        aliases,
+        description,
+        profileJson,
+        jsonError,
+        onSave,
+    ]);
+
+    // Expose Handle
+    useImperativeHandle(
+        ref,
+        () => ({
+            isDirty: () => isDirty,
+            save: syncToParent,
+        }),
+        [syncToParent, isDirty],
+    );
+
+    // Handlers
+    // Phase 3 Performance Fix: 将大量字符串解析加上防抖，避免卡死输入法
+    const handleJsonChangeDebounced = useMemo(
+        () =>
+            debounce((val: string) => {
+                setProfileJson(val);
+                setIsDirty(true);
+                try {
+                    JSON.parse(val);
+                    setJsonError(null);
+                } catch (error: any) {
+                    setJsonError(error.message);
+                }
+            }, 300),
+        [],
+    );
+
+    // 清理防抖
+    useEffect(
+        () => () => {
+            handleJsonChangeDebounced.cancel();
+        },
+        [handleJsonChangeDebounced],
+    );
+
+    const handleJsonChange = (val: string) => {
+        // 先局部更新 UI 输入框视图（可以用非受控或直接存一个 immediate state）
+        // 但这里沿用组件自带的方法因为 React 18 对 onChange 的处理比较好
+        // 主要是对 JSON 校验动作进行防抖
+        setProfileJson(val); // 保持流畅的回显
+        setIsDirty(true);
+        handleJsonChangeDebounced(val); // 防抖进行语法检查
+    };
+
+    const handleBlur = () => {
+        if (timeoutRef.current) clearTimeout(timeoutRef.current);
+        timeoutRef.current = window.setTimeout(() => {
+            if (isMountedRef.current && isDirty && !jsonError) {
+                syncToParent();
+            }
+        }, 200);
+    };
+
+    const handleGenerateDesc = () => {
+        if (jsonError || !entity) return;
+        try {
+            const profileObj = JSON.parse(profileJson);
+
+            // 合并 tracked 字段当前值，使生成的 description 含状态字段（完整快照）
+            const tracked = Array.isArray(entity.tracked_fields)
+                ? entity.tracked_fields
+                : [];
+            const fullProfile: Record<string, unknown> = { ...profileObj };
+            for (const field of tracked) {
+                const cur = currentValue(entity.field_history?.[field]);
+                if (cur !== undefined) {
+                    fullProfile[field] = cur;
+                } else if (field in (entity.profile || {})) {
+                    fullProfile[field] = entity.profile![field];
+                }
+            }
+
+            // V1.2.9: Simple YAML structure
+            // Format:
+            // 实体名称
+            // Profile:
+            //   (indented content)
+            // Note: type is already indicated by XML tag <character_state> etc.
+
+            const entityObj = {
+                profile: fullProfile,
+            };
+
+            const yamlContent = yamlDump(entityObj, {
+                indent: 2,
+                lineWidth: -1,
+                noRefs: true,
+                sortKeys: false,
+            });
+
+            const newDesc = `${name}\n${yamlContent.trim()}`;
+
+            setDescription(newDesc);
+            setIsDirty(true);
+
+            // V1.2.9 FIX: Only send incremental updates to avoid stale closure overwriting
+            onSave?.(entity.id, { description: newDesc, profile: fullProfile });
+        } catch {
+            alert("Profile JSON 格式错误，无法生成描述");
+        }
+    };
+
+    // 只读状态字段视图：从 field_history 解析当前值 + 历史区间数
+    const trackedFieldsView = useMemo(() => {
+        if (!entity) return [];
+        const tracked = Array.isArray(entity.tracked_fields)
+            ? entity.tracked_fields
+            : [];
+        return tracked.map((field) => {
+            const hist = entity.field_history?.[field];
+            const value = currentValue(hist);
+            const intervalCount = hist?.length ?? 0;
+            return { field, value, intervalCount };
+        });
+    }, [entity]);
+
+    if (!entity) {
+        return (
+            <div className="flex flex-col items-center justify-center h-full text-meta gap-2">
+                <p className="text-sm font-light">选择一个实体查看详情</p>
+            </div>
+        );
+    }
+
+    const formContent = (
+        <>
+            {/* 基本信息 */}
+            <div className="space-y-4">
+                <div>
+                    <label className="text-xs text-meta">实体名称</label>
+                    <input
+                        type="text"
+                        value={name}
+                        onChange={(e) => {
+                            setName(e.target.value);
+                            setIsDirty(true);
+                        }}
+                        onBlur={handleBlur}
+                        style={inputStyle}
+                        className="placeholder:text-meta/40 focus:border-primary font-medium text-lg text-heading"
+                    />
+                </div>
+
+                <div className="flex gap-4">
+                    <div className="flex-1">
+                        <label className="text-xs text-meta">类型</label>
+                        <select
+                            value={type}
+                            onChange={(e) => {
+                                setType(e.target.value);
+                                setIsDirty(true);
+                                handleBlur(); // Trigger sync
+                            }}
+                            className={`w-full py-2 bg-transparent border-b border-border outline-none text-sm appearance-none cursor-pointer ${getEntityTextTypeColor(
+                                type,
+                            )}`}
+                        >
+                            {ENTITY_TYPES.map((t) => (
+                                <option
+                                    key={t.value}
+                                    value={t.value}
+                                    className="bg-popover text-foreground"
+                                >
+                                    {t.label}
+                                </option>
+                            ))}
+                        </select>
+                    </div>
+                </div>
+
+                <div>
+                    <label className="text-xs text-meta">别名 (逗号分隔)</label>
+                    <input
+                        type="text"
+                        value={aliases}
+                        onChange={(e) => {
+                            setAliases(e.target.value);
+                            setIsDirty(true);
+                        }}
+                        onBlur={handleBlur}
+                        style={inputStyle}
+                        placeholder="如：小红, Red, 那个女孩"
+                    />
+                </div>
+            </div>
+            <Divider spacing="lg" />
+            {/* 状态字段（只读，来自 field_history） */}
+            {trackedFieldsView.length > 0 && (
+                <div className="flex flex-col gap-2">
+                    <div className="flex items-center gap-1.5">
+                        <History size={11} className="text-meta" />
+                        <label className="text-xs text-meta font-medium uppercase tracking-wider">
+                            状态字段（版本化 · 只读）
+                        </label>
+                    </div>
+                    <p className="text-[10px] text-meta/70 -mt-1">
+                        这些字段由剧情提取自动维护变更历史，不在此手动编辑。
+                    </p>
+                    <div className="flex flex-col gap-1.5 mt-1">
+                        {trackedFieldsView.map(
+                            ({ field, value, intervalCount }) => (
+                                <div
+                                    key={field}
+                                    className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-muted/40 border border-border/60"
+                                >
+                                    <span className="text-xs text-meta font-mono shrink-0">
+                                        {field}
+                                    </span>
+                                    <span className="text-xs text-foreground font-mono truncate text-right">
+                                        {formatTrackedValue(value)}
+                                    </span>
+                                    {intervalCount > 1 && (
+                                        <span
+                                            className="text-[9px] text-primary/70 shrink-0"
+                                            title={`${intervalCount} 段历史区间`}
+                                        >
+                                            ×{intervalCount}
+                                        </span>
+                                    )}
+                                </div>
+                            ),
+                        )}
+                    </div>
+                </div>
+            )}
+            <Divider spacing="lg" />
+            {/* Profile JSON Editor */}
+            <div className="flex flex-col gap-2 flex-1 min-h-50">
+                <div className="flex justify-between items-center">
+                    <label className="text-xs text-meta font-medium uppercase tracking-wider">
+                        元数据 Profile (JSON)
+                    </label>
+                    {jsonError && (
+                        <span className="text-xs text-destructive flex items-center gap-1">
+                            <AlertTriangle size={12} />
+                            格式错误
+                        </span>
+                    )}
+                </div>
+                <textarea
+                    value={profileJson}
+                    onChange={(e) => handleJsonChange(e.target.value)}
+                    onBlur={handleBlur}
+                    className={`
+                        flex-1 w-full p-4 font-mono text-xs leading-relaxed
+                        bg-muted/50 border rounded-md resize-none outline-none
+
+                        ${
+                            jsonError
+                                ? "border-destructive focus:border-destructive"
+                                : "border-border focus:border-value"
+                        }
+                    `}
+                    spellCheck={false}
+                />
+            </div>
+            <Divider spacing="lg" />
+            {/* Description (Burn-in) */}
+            <div className="flex flex-col gap-2">
+                <div className="flex justify-between items-center">
+                    <label className="text-xs text-meta">
+                        烧录描述 (YAML/Text)
+                    </label>
+                    <button
+                        type="button"
+                        onClick={handleGenerateDesc}
+                        className="flex items-center gap-1 text-[10px] text-primary hover:underline"
+                        title="基于 Profile 生成描述文本"
+                    >
+                        <RefreshCw size={10} />
+                        从 Profile 生成
+                    </button>
+                </div>
+                <textarea
+                    value={description}
+                    onChange={(e) => {
+                        setDescription(e.target.value);
+                        setIsDirty(true);
+                    }}
+                    onBlur={handleBlur}
+                    rows={6}
+                    className="w-full p-3 text-sm bg-transparent border border-border rounded-md outline-none focus:border-primary resize-vertical"
+                    placeholder="用于提交给 LLM 的实体描述信息..."
+                />
+                <p className="text-[10px] text-meta">
+                    *RAG 检索时将直接使用此字段的内容作为上下文
+                </p>
+            </div>
+            <div className="h-4" /> {/* Bottom Spacer */}
+        </>
+    );
+
+    // Render logic matches EventEditor (Mobile/Desktop modes)
+    if (isFullScreen) {
+        return (
+            <div className="h-full flex flex-col bg-transparent">
+                <EditorHeader
+                    title="编辑实体"
+                    onClose={onClose}
+                    variant="fullscreen"
+                    actions={
+                        <button
+                            type="button"
+                            onClick={() => onDelete?.(entity.id)}
+                            className="p-1.5 text-destructive hover:bg-destructive/10 rounded"
+                        >
+                            <Trash2 size={16} />
+                        </button>
+                    }
+                />
+                <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                    {formContent}
+                </div>
+            </div>
+        );
+    }
+
+    return (
+        <div className="h-full flex flex-col min-h-0">
+            {/* 桌面端内部 Header，移动端使用外部 MobileFullscreenForm Header */}
+            {!isMobile && (
+                <EditorHeader
+                    title="编辑实体"
+                    onClose={onClose}
+                    variant="sidebar"
+                    titleClassName="text-primary"
+                    actions={
+                        <button
+                            type="button"
+                            onClick={() => onDelete?.(entity.id)}
+                            className="p-1.5 text-destructive hover:bg-destructive/10 rounded"
+                        >
+                            <Trash2 size={16} />
+                        </button>
+                    }
+                />
+            )}
+            <div className="flex-1 overflow-y-auto py-4 space-y-4 no-scrollbar">
+                {formContent}
+            </div>
+        </div>
+    );
+};
+
+EntityEditor.displayName = "EntityEditor";

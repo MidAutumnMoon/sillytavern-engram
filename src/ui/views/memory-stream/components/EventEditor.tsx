@@ -1,0 +1,658 @@
+/**
+ * EventEditor - 事件编辑面板
+ *
+ * V0.8.5:
+ * - KV 自动烧录进 summary（始终开启）
+ * - 编辑即时反馈到父组件
+ */
+import type { EventNode } from "@/data/types/graph.ts";
+import { TextField } from "@/ui/components/form/FormComponents.tsx";
+import { Divider } from "@/ui/components/layout/Divider.tsx";
+import { useResponsive } from "@/ui/hooks/useResponsive.ts";
+import { debounce } from "lodash";
+import { Archive, Lock, LockOpen } from "lucide-react";
+import React, {
+    useCallback,
+    useEffect,
+    useImperativeHandle,
+    useMemo,
+    useRef,
+    useState,
+} from "react";
+import { EditorHeader } from "./EditorHeader.tsx";
+import { EventEditorActions } from "./EventEditorActions.tsx";
+import { ToggleRow } from "./ToggleRow.tsx";
+
+// ==================== 类型定义 ====================
+
+interface EventEditorProps {
+    event: EventNode | null;
+    isFullScreen?: boolean;
+    /** 编辑回调（暂存修改，不立即保存） */
+    onSave?: (id: string, updates: Partial<EventNode>) => void;
+    onDelete?: (id: string) => void;
+    onClose: () => void;
+}
+
+/** 暴露给父组件的方法 */
+export interface EventEditorHandle {
+    save: () => void;
+    isDirty: () => boolean;
+}
+
+interface FieldOverrides {
+    eventType?: string;
+    timeAnchor?: string;
+    location?: string;
+    roleText?: string;
+    logicText?: string;
+    score?: number;
+    summary?: string; // V1.2.9: Add summary to avoid stale closure
+    isArchived?: boolean;
+    isLocked?: boolean;
+}
+
+// ==================== 样式 ====================
+
+const inputStyle: React.CSSProperties = {
+    background: "transparent",
+    backgroundColor: "transparent",
+    border: "none",
+    borderBottom: "1px solid var(--border)",
+    borderRadius: 0,
+    boxShadow: "none",
+    color: "var(--foreground, inherit)",
+    fontSize: "14px",
+    outline: "none",
+    padding: "8px 0",
+    width: "100%",
+};
+
+// ==================== KV 烧录函数 ====================
+
+/**
+ * 根据 KV 字段自动生成 summary
+ */
+function generateSummaryFromKV(
+    kv: Partial<EventNode["structured_kv"]> | null | undefined,
+): string {
+    if (!kv) return "";
+
+    const parts: string[] = [];
+
+    // 时间和地点
+    const locationStr = Array.isArray(kv.location)
+        ? kv.location.join(", ")
+        : kv.location || "";
+    if (kv.time_anchor && locationStr) {
+        parts.push(`【${kv.time_anchor}·${locationStr}】`);
+    } else if (kv.time_anchor) {
+        parts.push(`【${kv.time_anchor}】`);
+    } else if (locationStr) {
+        parts.push(`【${locationStr}】`);
+    }
+
+    // 人物
+    if (Array.isArray(kv.role) && kv.role.length > 0) {
+        parts.push(kv.role.join("、"));
+    }
+
+    // 事件
+    if (kv.event) {
+        parts.push(kv.event);
+    }
+
+    // 逻辑标签
+    if (Array.isArray(kv.logic) && kv.logic.length > 0) {
+        parts.push(`(${kv.logic.join("/")})`);
+    }
+
+    return parts.join(" ").trim();
+}
+
+// ==================== 组件 ====================
+
+export const EventEditor = ({
+    event,
+    isFullScreen = false,
+    onSave,
+    onDelete,
+    onClose,
+    ref,
+}: EventEditorProps & { ref?: React.Ref<EventEditorHandle> }) => {
+    const isMobile = useResponsive();
+    // 编辑状态
+    const [summary, setSummary] = useState("");
+    const [eventType, setEventType] = useState("");
+    const [timeAnchor, setTimeAnchor] = useState("");
+    const [location, setLocation] = useState("");
+    const [roleText, setRoleText] = useState("");
+    const [logicText, setLogicText] = useState("");
+    const [score, setScore] = useState(0.5);
+    const [isArchived, setIsArchived] = useState(false);
+    const [isLocked, setIsLocked] = useState(false);
+    const [isDirty, setIsDirty] = useState(false);
+    const [lastEventId, setLastEventId] = useState<string | null>(null);
+
+    const isComposingRef = useRef(false);
+    const isMountedRef = useRef(true);
+    const blurTimeoutRef = useRef<number | null>(null);
+
+    useEffect(
+        () => () => {
+            isMountedRef.current = false;
+            if (blurTimeoutRef.current) clearTimeout(blurTimeoutRef.current);
+        },
+        [],
+    );
+
+    // 同步事件数据到表单
+    useEffect(() => {
+        if (event && event.id !== lastEventId) {
+            setSummary(event.summary);
+            setEventType(event.structured_kv?.event || "");
+            setTimeAnchor(event.structured_kv?.time_anchor || "");
+            // V1.0.2: location 现在是数组，显示为逗号分隔
+            const locArray = event.structured_kv?.location || [];
+            setLocation(
+                Array.isArray(locArray)
+                    ? locArray.join(", ")
+                    : String(locArray || ""),
+            );
+            setRoleText(event.structured_kv?.role?.join(", ") || "");
+            setLogicText(event.structured_kv?.logic?.join(", ") || "");
+            setScore(event.significance_score);
+            setIsArchived(Boolean(event.is_archived));
+            setIsLocked(Boolean(event.is_locked));
+            setIsDirty(false);
+            setLastEventId(event.id);
+        }
+    }, [event, lastEventId]);
+
+    const handleDelete = () => {
+        if (confirm("确定删除这个事件吗？此操作不可撤销。")) {
+            onDelete?.(event!.id);
+        }
+    };
+
+    // V1.2.9: Use overrides.summary if provided, else auto-generate, else use state
+    // Phase 1 Performance Fix: Debounce sync to avoid excessive re-renders in parent
+    const syncToParentDebounced = useMemo(
+        () =>
+            debounce((id: string, updates: Partial<EventNode>) => {
+                onSave?.(id, updates);
+            }, 500),
+        [onSave],
+    );
+
+    useEffect(
+        () => () => syncToParentDebounced.cancel(),
+        [syncToParentDebounced],
+    );
+
+    const syncToParent = useCallback(
+        (overrides: FieldOverrides = {}, immediate = false) => {
+            if (!event) return;
+
+            const fields = {
+                eventType: overrides.eventType ?? eventType,
+                isArchived: overrides.isArchived ?? isArchived,
+                isLocked: overrides.isLocked ?? isLocked,
+                location: overrides.location ?? location,
+                logicText: overrides.logicText ?? logicText,
+                roleText: overrides.roleText ?? roleText,
+                score: overrides.score ?? score,
+                timeAnchor: overrides.timeAnchor ?? timeAnchor,
+            };
+
+            const splitTrim = (s: string) =>
+                s
+                    .split(",")
+                    .map((v) => v.trim())
+                    .filter(Boolean);
+
+            const kv = {
+                causality: event.structured_kv?.causality || "",
+                event: fields.eventType,
+                location: splitTrim(fields.location),
+                logic: splitTrim(fields.logicText),
+                role: splitTrim(fields.roleText),
+                time_anchor: fields.timeAnchor,
+            };
+
+            const autoSummary = generateSummaryFromKV(kv);
+            // V1.4.3 Fix: 优先使用覆盖值，其次是当前手填/暂存的 summary，然后是 KV 生成的，最后兜底用数据库里的
+            const finalSummary =
+                overrides.summary ?? summary ?? autoSummary ?? event.summary;
+
+            const updates = {
+                is_archived: fields.isArchived,
+                is_locked: fields.isLocked,
+                significance_score: fields.score,
+                structured_kv: { ...event.structured_kv, ...kv },
+                summary: finalSummary,
+            };
+
+            if (immediate) {
+                syncToParentDebounced.cancel();
+                onSave?.(event.id, updates);
+            } else {
+                syncToParentDebounced(event.id, updates);
+            }
+        },
+        [
+            event,
+            eventType,
+            timeAnchor,
+            location,
+            roleText,
+            logicText,
+            score,
+            summary,
+            onSave,
+            syncToParentDebounced,
+        ],
+    );
+
+    // 暴露方法给父组件
+    useImperativeHandle(
+        ref,
+        () => ({
+            save: () => syncToParent({}, true), // Force immediate save
+            isDirty: () => isDirty,
+        }),
+        [syncToParent, isDirty],
+    );
+
+    const handleCompositionStart = () => {
+        isComposingRef.current = true;
+    };
+
+    const handleCompositionEnd = (
+        e: React.CompositionEvent<HTMLInputElement>,
+        setter: (v: string) => void,
+        fieldName: keyof FieldOverrides,
+    ) => {
+        isComposingRef.current = false;
+        if (!isMountedRef.current) return;
+
+        const { value } = e.currentTarget;
+        setter(value);
+        setIsDirty(true);
+        syncToParent({ [fieldName]: value });
+    };
+
+    const updateField = (
+        setter: (v: string) => void,
+        value: string,
+        fieldName: keyof FieldOverrides,
+    ) => {
+        setter(value);
+        setIsDirty(true);
+        if (!isComposingRef.current) syncToParent({ [fieldName]: value });
+    };
+
+    const handleBlur = () => {
+        if (blurTimeoutRef.current) clearTimeout(blurTimeoutRef.current);
+        blurTimeoutRef.current = window.setTimeout(() => {
+            if (isMountedRef.current && isDirty) syncToParent({}, true);
+        }, 50);
+    };
+
+    // 移除导致全量渲染的无保护 updateScore，交由 input 的拆分事件直接更新
+
+    if (!event) {
+        return (
+            <div className="flex flex-col items-center justify-center h-full text-meta gap-2 p-8">
+                <p className="text-sm font-light">选择一个事件查看详情</p>
+            </div>
+        );
+    }
+
+    // 共享的表单内容
+    const formContent = (
+        <>
+            {/* 事件类型 */}
+            <div className="flex flex-col gap-1">
+                <label className="text-xs text-meta">事件类型</label>
+                <input
+                    type="text"
+                    value={eventType}
+                    onChange={(e) =>
+                        updateField(setEventType, e.target.value, "eventType")
+                    }
+                    onCompositionStart={handleCompositionStart}
+                    onCompositionEnd={(e) =>
+                        handleCompositionEnd(e, setEventType, "eventType")
+                    }
+                    onBlur={handleBlur}
+                    style={inputStyle}
+                    className="placeholder:text-meta/40 focus:border-primary text-heading"
+                    placeholder="如：任务确认、战斗结束"
+                />
+            </div>
+
+            {/* 摘要 */}
+            <div className="flex flex-col gap-1">
+                <div className="flex justify-between items-center">
+                    <label className="text-xs text-meta">摘要内容</label>
+                    <button
+                        type="button"
+                        onClick={() => {
+                            const autoSummary = generateSummaryFromKV({
+                                event: eventType,
+                                location: location
+                                    .split(",")
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                logic: logicText
+                                    .split(",")
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                role: roleText
+                                    .split(",")
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                time_anchor: timeAnchor,
+                            });
+                            setSummary(autoSummary);
+                            setIsDirty(true);
+                            // V1.2.9: Pass summary directly to avoid stale closure
+                            syncToParent({ summary: autoSummary });
+                        }}
+                        className="text-[10px] text-primary hover:underline"
+                    >
+                        使用 KV 生成
+                    </button>
+                </div>
+                <TextField
+                    label=""
+                    value={summary}
+                    onChange={(value: string) => {
+                        setSummary(value);
+                        setIsDirty(true);
+                        // 走统一防抖链路，避免每次输入都触发父层全量重算
+                        syncToParent({ summary: value });
+                    }}
+                    multiline
+                    rows={6}
+                    placeholder="输入事件摘要..."
+                    className="font-mono text-sm"
+                />
+            </div>
+
+            {/* 时间锚点 */}
+            <div className="flex flex-col gap-1">
+                <label className="text-xs text-meta">时间锚点</label>
+                <input
+                    type="text"
+                    value={timeAnchor}
+                    onChange={(e) =>
+                        updateField(setTimeAnchor, e.target.value, "timeAnchor")
+                    }
+                    onCompositionStart={handleCompositionStart}
+                    onCompositionEnd={(e) =>
+                        handleCompositionEnd(e, setTimeAnchor, "timeAnchor")
+                    }
+                    onBlur={handleBlur}
+                    style={inputStyle}
+                    className="placeholder:text-meta/40 focus:border-primary"
+                    placeholder="如：太阳历1023年4月4日"
+                />
+            </div>
+
+            {/* 地点 */}
+            <div className="flex flex-col gap-1">
+                <label className="text-xs text-meta">地点</label>
+                <input
+                    type="text"
+                    value={location}
+                    onChange={(e) =>
+                        updateField(setLocation, e.target.value, "location")
+                    }
+                    onCompositionStart={handleCompositionStart}
+                    onCompositionEnd={(e) =>
+                        handleCompositionEnd(e, setLocation, "location")
+                    }
+                    onBlur={handleBlur}
+                    style={inputStyle}
+                    className="placeholder:text-meta/40 focus:border-primary text-value"
+                    placeholder="地点（逗号分隔多个），如：边境公会大厅, 小镇酒馆"
+                />
+            </div>
+
+            {/* 人物 */}
+            <div className="flex flex-col gap-1">
+                <label className="text-xs text-meta">人物（逗号分隔）</label>
+                <input
+                    type="text"
+                    value={roleText}
+                    onChange={(e) =>
+                        updateField(setRoleText, e.target.value, "roleText")
+                    }
+                    onCompositionStart={handleCompositionStart}
+                    onCompositionEnd={(e) =>
+                        handleCompositionEnd(e, setRoleText, "roleText")
+                    }
+                    onBlur={handleBlur}
+                    style={inputStyle}
+                    className="placeholder:text-meta/40 focus:border-primary text-emphasis"
+                    placeholder="如：{{user}}, 赫伯"
+                />
+            </div>
+
+            {/* 逻辑标签 */}
+            <div className="flex flex-col gap-1">
+                <label className="text-xs text-meta">
+                    逻辑标签（逗号分隔）
+                </label>
+                <input
+                    type="text"
+                    value={logicText}
+                    onChange={(e) =>
+                        updateField(setLogicText, e.target.value, "logicText")
+                    }
+                    onCompositionStart={handleCompositionStart}
+                    onCompositionEnd={(e) =>
+                        handleCompositionEnd(e, setLogicText, "logicText")
+                    }
+                    onBlur={handleBlur}
+                    style={inputStyle}
+                    className="placeholder:text-meta/40 focus:border-primary text-label"
+                    placeholder="如：起点, 伏笔"
+                />
+            </div>
+
+            {/* 重要性分数 */}
+            <div className="flex flex-col gap-2">
+                <div className="flex justify-between items-center">
+                    <label className="text-xs text-meta">重要性分数</label>
+                    <div className="flex items-center gap-1">
+                        <input
+                            type="number"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={score}
+                            onChange={(e) => {
+                                let val = Number.parseFloat(e.target.value);
+                                if (Number.isNaN(val)) val = 0;
+                                val = Math.max(0, Math.min(1, val));
+                                setScore(val);
+                                setIsDirty(true);
+                                syncToParent({ score: val });
+                            }}
+                            className={`bg-transparent border-0 border-b border-transparent focus:border-border outline-none text-base font-medium mx-0.5 text-right w-16 px-0 py-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${
+                                score >= 0.8
+                                    ? "text-emphasis"
+                                    : score >= 0.5
+                                      ? "text-value"
+                                      : "text-label"
+                            }`}
+                        />
+                    </div>
+                </div>
+            </div>
+
+            {/* 锁定状态 */}
+            <ToggleRow
+                label="锁定此事件"
+                hint="锁定后将防止该记忆在自动精简或清理时被删除"
+                icon={
+                    isLocked ? (
+                        <Lock size={12} className="text-emphasis" />
+                    ) : (
+                        <LockOpen size={12} className="text-meta/60" />
+                    )
+                }
+                checked={isLocked}
+                activeColor="emphasis"
+                onChange={(val) => {
+                    setIsLocked(val);
+                    setIsDirty(true);
+                    syncToParent({ isLocked: val });
+                }}
+            />
+
+            {/* 归档状态 */}
+            <ToggleRow
+                label="归档此事件"
+                hint="归档后将不再参与自动摘要生成和实时上下文"
+                icon={
+                    <Archive
+                        size={12}
+                        className={isArchived ? "text-primary" : "text-meta/60"}
+                    />
+                }
+                checked={isArchived}
+                activeColor="primary"
+                onChange={(val) => {
+                    setIsArchived(val);
+                    setIsDirty(true);
+                    syncToParent({ isArchived: val });
+                }}
+            />
+
+            <Divider spacing="md" />
+
+            {/* 只读信息 */}
+            <div className="space-y-1 text-xs text-meta">
+                <p>
+                    ID:{" "}
+                    <span className="font-mono">{event.id.slice(0, 8)}...</span>
+                </p>
+                <p>
+                    Level:{" "}
+                    <span className="text-value font-medium">
+                        {event.level}
+                    </span>
+                </p>
+                {event.source_range && (
+                    <p>
+                        来源: {event.source_range.start_index}-
+                        {event.source_range.end_index}楼
+                    </p>
+                )}
+                <p>创建时间: {new Date(event.timestamp).toLocaleString()}</p>
+                <p>
+                    状态:
+                    {event.is_archived && (
+                        <span className="ml-1 text-emphasis">已归档</span>
+                    )}
+                    {event.is_embedded && (
+                        <span className="ml-1 text-value">已嵌入</span>
+                    )}
+                    {!event.is_archived && !event.is_embedded && (
+                        <span className="ml-1">活跃</span>
+                    )}
+                </p>
+            </div>
+        </>
+    );
+
+    // 全屏模式（移动端）
+    if (isFullScreen) {
+        return (
+            <div className="h-full flex flex-col bg-transparent">
+                <EditorHeader
+                    title="编辑事件"
+                    onClose={onClose}
+                    variant="fullscreen"
+                    titleClassName="text-foreground"
+                    actions={
+                        <EventEditorActions
+                            isArchived={isArchived}
+                            isLocked={isLocked}
+                            onToggleArchive={(val) => {
+                                setIsArchived(val);
+                                setIsDirty(true);
+                                syncToParent({ isArchived: val }, true);
+                            }}
+                            onToggleLock={(val) => {
+                                setIsLocked(val);
+                                setIsDirty(true);
+                                syncToParent({ isLocked: val }, true);
+                            }}
+                            onDelete={handleDelete}
+                        />
+                    }
+                />
+
+                {/* 表单内容 */}
+                <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                    {formContent}
+                </div>
+
+                {/* 底部操作栏 */}
+                <div className="p-4 border-t border-border shrink-0">
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        className="w-full py-2 text-sm border border-border rounded-md text-meta hover:text-foreground hover:border-foreground/30"
+                    >
+                        返回列表
+                    </button>
+                </div>
+            </div>
+        );
+    }
+
+    // 侧边栏模式（桌面端）
+    return (
+        <div className="h-full flex flex-col min-h-0">
+            {/* 头部 (桌面端显示，移动端由外部 Layout 处理) */}
+            {!isMobile && (
+                <EditorHeader
+                    title="编辑事件"
+                    onClose={onClose}
+                    variant="sidebar"
+                    titleClassName="text-primary"
+                    actions={
+                        <EventEditorActions
+                            isArchived={isArchived}
+                            isLocked={isLocked}
+                            onToggleArchive={(val) => {
+                                setIsArchived(val);
+                                setIsDirty(true);
+                                syncToParent({ isArchived: val }, true);
+                            }}
+                            onToggleLock={(val) => {
+                                setIsLocked(val);
+                                setIsDirty(true);
+                                syncToParent({ isLocked: val }, true);
+                            }}
+                            onDelete={handleDelete}
+                        />
+                    }
+                />
+            )}
+
+            {/* 表单内容 - 独立滚动 */}
+            <div className="flex-1 overflow-y-auto py-4 space-y-4 no-scrollbar">
+                {formContent}
+            </div>
+        </div>
+    );
+};
+
+EventEditor.displayName = "EventEditor";

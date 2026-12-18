@@ -1,0 +1,52 @@
+/**
+ * Engram Design Token 系统
+ * Fixed fallback colors from claudeDarkTheme (ThemeManager was removed in Phase 1.4)
+ */
+
+:root {
+    /* Fixed Theme: Claude (Dark) */
+    --background: oklch(0.2679 0.0036 106.6427);
+    --foreground: oklch(0.8074 0.0142 93.0137);
+    --card: oklch(0.2679 0.0036 106.6427);
+    --card-foreground: oklch(0.8074 0.0142 93.0137);
+    --popover: oklch(0.2357 0.0024 67.7077);
+    --popover-foreground: oklch(0.8074 0.0142 93.0137);
+    --primary: oklch(0.6724 0.1308 38.7559);
+    --primary-foreground: oklch(1 0 0);
+    --secondary: oklch(0.2213 0.0038 106.707);
+    --secondary-foreground: oklch(0.8074 0.0142 93.0137);
+    --muted: oklch(0.2357 0.0024 67.7077);
+    --muted-foreground: oklch(0.7713 0.0169 99.0657);
+    --accent: oklch(0.6724 0.1308 38.7559);
+    --accent-foreground: oklch(1 0 0);
+    --destructive: oklch(0.6368 0.2078 25.3313);
+    --destructive-foreground: oklch(1 0 0);
+    --border: oklch(0.8074 0.0142 93.0137 / 0.15);
+    --input: oklch(0.4336 0.0113 100.2195);
+    --ring: oklch(0.6724 0.1308 38.7559);
+    --heading: oklch(0.6724 0.1308 38.7559);
+    --label: oklch(0.6898 0.1581 290.4107);
+    --meta: oklch(0.4336 0.0113 100.2195);
+    --link: oklch(0.8816 0.0276 93.128);
+    --value: oklch(0.6907 0.1554 160.3454);
+    --emphasis: oklch(0.7066 0.15 48);
+    --sidebar: oklch(0.2357 0.0024 67.7077);
+    --sidebar-foreground: oklch(0.7713 0.0169 99.0657);
+    --sidebar-primary: oklch(0.6724 0.1308 38.7559);
+    --sidebar-primary-foreground: oklch(1 0 0);
+    --sidebar-accent: oklch(0.2213 0.0038 106.707);
+    --sidebar-accent-foreground: oklch(0.8074 0.0142 93.0137);
+    --sidebar-border: oklch(0.7713 0.0169 99.0657 / 0.15);
+    --sidebar-ring: oklch(0.6724 0.1308 38.7559);
+    --radius: 0.4rem;
+
+    /* Status Colors */
+    --engram-success: oklch(0.6907 0.1554 160.3454);
+    --engram-warning: oklch(0.7066 0.15 48);
+    --engram-error: oklch(0.6368 0.2078 25.3313);
+
+    /* Z-index 层级 */
+    --engram-z-dropdown: 100;
+    --engram-z-modal: 1000;
+    --engram-z-panel: 10000;
+}

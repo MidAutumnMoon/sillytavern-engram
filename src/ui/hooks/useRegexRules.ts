@@ -1,0 +1,115 @@
+/**
+ * UseRegexRules - 正则替换规则管理
+ */
+
+import { getSetting, setSetting } from "@/config/settings.ts";
+import {
+    DEFAULT_REGEX_RULES,
+    reconcileRegexRules,
+    regexProcessor,
+    type RegexRule,
+} from "@/domain/regex/RegexProcessor.ts";
+import { useCallback, useEffect, useState } from "react";
+
+export interface UseRegexRulesReturn {
+    regexRules: RegexRule[];
+    editingRule: RegexRule | null;
+    hasChanges: boolean;
+
+    selectRule: (id: string) => void;
+    addRule: () => void;
+    updateRule: (updates: Partial<RegexRule>) => void;
+    toggleRule: (id: string) => void;
+    deleteRule: (id: string) => void;
+    reorderRules: (rules: RegexRule[]) => void;
+    saveRegexRules: () => Promise<void>;
+}
+
+export function useRegexRules(): UseRegexRulesReturn {
+    const [regexRules, setRegexRules] = useState<RegexRule[]>([
+        ...DEFAULT_REGEX_RULES,
+    ]);
+    const [editingRule, setEditingRule] = useState<RegexRule | null>(null);
+    const [hasChanges, setHasChanges] = useState(false);
+
+    useEffect(() => {
+        const savedRules = getSetting("regexRules");
+        // 始终对齐：内置规则以源码为准，用户规则原样保留
+        setRegexRules(reconcileRegexRules(savedRules ?? []));
+    }, []);
+
+    const selectRule = useCallback(
+        (id: string) => {
+            const rule = regexRules.find((r) => r.id === id);
+            setEditingRule(rule || null);
+        },
+        [regexRules],
+    );
+
+    const addRule = useCallback(() => {
+        const newRule: RegexRule = {
+            description: "",
+            enabled: true,
+            flags: "gi",
+            id: `rule_${Date.now()}`,
+            name: "新规则",
+            pattern: "",
+            replacement: "",
+            scope: "both",
+        };
+        setRegexRules((prev) => [...prev, newRule]);
+        setEditingRule(newRule);
+        setHasChanges(true);
+    }, []);
+
+    const updateRule = useCallback(
+        (updates: Partial<RegexRule>) => {
+            if (!editingRule) return;
+            const updated = { ...editingRule, ...updates };
+            setEditingRule(updated);
+            setRegexRules((prev) =>
+                prev.map((r) => (r.id === updated.id ? updated : r)),
+            );
+            setHasChanges(true);
+        },
+        [editingRule],
+    );
+
+    const toggleRule = useCallback((id: string) => {
+        setRegexRules((prev) =>
+            prev.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)),
+        );
+        setHasChanges(true);
+    }, []);
+
+    const deleteRule = useCallback((id: string) => {
+        setRegexRules((prev) => prev.filter((r) => r.id !== id));
+        setEditingRule((current) => (current?.id === id ? null : current));
+        setHasChanges(true);
+    }, []);
+
+    const reorderRules = useCallback((newOrder: RegexRule[]) => {
+        setRegexRules(newOrder);
+        setHasChanges(true);
+    }, []);
+
+    const saveRegexRules = useCallback(async () => {
+        setSetting("regexRules", regexRules);
+        // 同步更新 Processor
+        regexProcessor.setRules(regexRules);
+        setHasChanges(false);
+    }, [regexRules]);
+
+    return {
+        addRule,
+        deleteRule,
+        editingRule,
+        hasChanges,
+        regexRules,
+        reorderRules,
+        saveRegexRules,
+        selectRule,
+        toggleRule,
+        updateRule,
+    };
+}

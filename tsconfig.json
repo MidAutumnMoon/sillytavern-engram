@@ -1,0 +1,23 @@
+{
+    "compilerOptions": {
+        "target": "ES2022",
+        "module": "ESNext",
+        "moduleResolution": "bundler",
+        "lib": ["ESNext", "DOM", "DOM.Iterable"],
+
+        "jsx": "react-jsx",
+
+        "strict": true,
+        "isolatedModules": true,
+        "noEmit": true,
+        "skipLibCheck": true,
+
+        "allowImportingTsExtensions": true,
+        "resolveJsonModule": true,
+
+        "paths": {
+            "@/*": ["./src/*"]
+        }
+    },
+    "include": ["src", "test", "scripts", "global.d.ts", "vite.config.ts"]
+}

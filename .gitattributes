@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+# Vendored upstream sources: exclude from GitHub language stats and "search
+# in this repository" noise.
+vendor/** linguist-vendored
